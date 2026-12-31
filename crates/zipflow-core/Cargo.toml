@@ -1,0 +1,19 @@
+[package]
+name = "zipflow-core"
+description = "Safe, streaming archive core for ZipFlow (ZIP / 7z / TAR / GZ / ZSTD)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror = "2"
+zip = { version = "2", default-features = false, features = ["deflate", "zstd"] }
+flate2 = "1"
+tar = "0.4"
+zstd = "0.13"
+sevenz-rust2 = { version = "0.30", features = ["compress"] }
+encoding_rs = "0.8"
+walkdir = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
