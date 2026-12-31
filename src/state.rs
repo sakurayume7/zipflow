@@ -41,7 +41,7 @@ pub struct ZipFlow {
 impl ZipFlow {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (tx, rx) = async_channel::unbounded();
-        let this = Self {
+        let mut this = Self {
             archives: Vec::new(),
             current: None,
             selected_path: None,
@@ -66,6 +66,14 @@ impl ZipFlow {
         })
         .detach();
 
+        // Allow `zipflow.exe path/to/archive.zip` (and Windows file association).
+        if let Some(arg) = std::env::args().nth(1) {
+            let path = PathBuf::from(arg);
+            if path.is_file() {
+                this.open_archive(path, cx);
+            }
+        }
+
         this
     }
 
@@ -82,7 +90,7 @@ impl ZipFlow {
                             .find(|e| !e.is_dir)
                             .map(|e| e.path.clone());
                         self.status = format!(
-                            "{} · {} 个文件 · {} · 压缩后 {}",
+                            "{} · {} 个文件 · 原始 {} · 归档 {}",
                             info.path.file_name().unwrap_or_default().to_string_lossy(),
                             info.file_count(),
                             format_bytes(info.total_uncompressed),
