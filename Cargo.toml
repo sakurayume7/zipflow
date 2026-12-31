@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/zipflow-core"]
+members = [".", "crates/zipflow-core", "crates/zipflow-shell"]
 resolver = "3"
 
 [workspace.package]
@@ -11,6 +11,7 @@ repository = "https://github.com/sakurayume7/zipflow"
 
 [workspace.dependencies]
 zipflow-core = { path = "crates/zipflow-core" }
+zipflow-shell = { path = "crates/zipflow-shell" }
 
 [package]
 name = "zipflow"
@@ -23,6 +24,7 @@ repository.workspace = true
 
 [dependencies]
 zipflow-core = { workspace = true }
+zipflow-shell = { workspace = true }
 gpui = "0.3"
 gpui_platform = "0.3"
 rfd = "0.15"

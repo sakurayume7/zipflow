@@ -32,7 +32,7 @@
 需要 Rust stable（建议 1.85+）以及 Windows C/C++ 链接环境（MSVC Build Tools 或 MinGW-w64，GPUI 的 Windows 资源编译与 zstd-sys 需要 C 编译器）。
 
 ```powershell
-cargo build --release
+cargo build --release --workspace
 ```
 
 可执行文件位于 `target/release/zipflow.exe`。运行测试：
@@ -51,13 +51,13 @@ cargo test --workspace
 - **最近打开**：左侧栏保留最近 12 个归档，单击即可重新打开
 - **命令行打开**：`zipflow.exe C:\path\to\archive.zip`（便于与文件类型关联）
 
-## 资源管理器右键菜单
+## 资源管理器右键菜单（Bandizip 样式）
 
-菜单写入 `HKCU\Software\Classes`，**仅影响当前用户，无需管理员权限，不修改系统级设置**。
+通过 COM Shell 扩展 `zipflow_shell.dll` 实现，**在 Windows 11 新型右键菜单顶层直接显示 `ZipFlow ▸` 子菜单**，不再折叠进「显示更多选项」。注册写入 `HKCU\Software\Classes`，仅影响当前用户、无需管理员权限。
 
 ### 安装方式（任选其一）
 
-1. 打开 ZipFlow，点击右上角「安装右键菜单」；再次点击可卸载（会切换为「右键菜单已启用 · 点击卸载」）。
+1. 打开 ZipFlow，点击右上角「安装右键菜单」；再次点击可卸载（按钮会切换为「右键菜单已启用 · 点击卸载」）。
 2. 命令行静默安装 / 卸载：
 
 ```powershell
@@ -65,24 +65,26 @@ cargo test --workspace
 .\target\release\zipflow.exe --uninstall-context-menu
 ```
 
-> 若之后移动了 `zipflow.exe`，下次启动时会自动修正已注册的 exe 路径；也可以重新执行安装命令。
+> `zipflow.exe` 与 `zipflow_shell.dll` 必须位于同一目录（执行 `cargo build --release --workspace` 即自动满足）。安装后若菜单未立即出现，重启一次资源管理器即可。移动程序目录后下次启动会自动修正注册路径。
 
-### 菜单项
+### 归档文件子菜单
 
-| 触发位置 | 菜单项 | 行为 |
-|---|---|---|
-| 归档文件（.zip/.7z/.tar/.tgz/.tar.gz/.zst/.tzst/.xz/.txz/.bz2/.tbz2） | 使用 ZipFlow 打开查看 | 打开主界面并加载归档、直接预览 |
-| 归档文件 | 解压到当前文件夹 | 静默解压到归档所在目录 |
-| 归档文件 | 解压到同名文件夹 | 静默解压到 `<归档名>\` |
-| 文件夹 / 文件 | 使用 ZipFlow 压缩为 ZIP | 在同级目录生成 `<名称>.zip` |
-| 文件夹 | 使用 ZipFlow 压缩为 7Z | 在同级目录生成 `<名称>.7z` |
-| 文件夹空白处 | 将当前文件夹压缩为 ZIP / 7Z | 在当前文件夹的父目录生成压缩包 |
+| 菜单项 | 行为 |
+|---|---|
+| 解压到此处 | **不判断包内结构**，直接把全部内容解压到压缩包所在目录 |
+| 智能解压到此处 | 包内顶层有多个条目时自动创建 `<压缩包名>\` 再解压；只有一个顶层条目时直接放到当前目录（Bandizip 智能解压语义） |
+| 解压到 `<压缩包名>\` | 无论包内结构，直接把内容放到与压缩包同名的文件夹 |
+| 解压到其他文件夹... | 打开 ZipFlow 并弹出目标文件夹选择框 |
+| 用 ZipFlow 打开... | 打开主界面查看文件列表与预览 |
 
-静默解压 / 压缩沿用同一套 Zip Slip 与压缩炸弹防护；若输出已存在会自动追加 `(2)` 后缀，不会覆盖已有压缩包；失败时弹出错误提示框。
+### 文件夹子菜单
 
-**两点说明**：
-- Windows 11 的新型右键菜单会把传统 shell 动词收纳到「显示更多选项」（或右键时按 `Shift`）中；想要直接显示在顶层菜单，需要额外编译 COM Shell 扩展，本版本未包含。
-- 传统注册表动词在同时选中多个文件时会被系统逐个调用，因此多选打包请直接打开 ZipFlow 主界面使用「压缩文件 / 压缩文件夹」，一次打包多个来源。
+| 菜单项 | 行为 |
+|---|---|
+| 使用 ZipFlow 压缩为 ZIP | 在同级目录生成 `<文件夹名>.zip` |
+| 使用 ZipFlow 压缩为 7Z | 在同级目录生成 `<文件夹名>.7z` |
+
+静默解压 / 压缩沿用同一套 Zip Slip 与压缩炸弹防护；解包时同名文件允许覆盖，压缩输出已存在时自动追加 `(2)` 后缀，失败时弹出错误提示框。同时选中多个归档时逐一执行对应动作。
 
 ## 项目结构
 
@@ -93,9 +95,9 @@ zipflow/
 │   ├── main.rs                 # 应用启动、窗口配置与命令行分发
 │   ├── state.rs                # 状态管理、后台任务与文件对话框
 │   ├── ui.rs                   # 三栏界面、预览面板、状态栏
-│   ├── context_menu.rs         # 资源管理器右键菜单注册与静默任务
+│   ├── context_menu.rs         # COM 右键菜单注册、命令行分发与静默任务
 │   └── theme.rs                # 深色主题配色
-└── crates/zipflow-core/        # 纯 Rust 核心库（无 UI 依赖）
+├── crates/zipflow-core/        # 纯 Rust 核心库（无 UI 依赖）
     ├── src/
     │   ├── format.rs           # 魔数 / 扩展名格式探测
     │   ├── list.rs             # 目录列举
@@ -107,6 +109,9 @@ zipflow/
     │   ├── utils.rs            # 体积格式化与类型判断
     │   └── error.rs            # 统一错误类型
     └── tests/integration.rs    # 端到端与安全性测试
+└── crates/zipflow-shell/       # COM Shell 扩展 DLL（Win11 顶层菜单）
+    ├── src/lib.rs              # DllGetClassObject / CLSID
+    └── src/menu.rs             # IShellExtInit + IContextMenu 子菜单
 ```
 
 ## 后续计划
@@ -114,7 +119,7 @@ zipflow/
 - 窗口拖放打开文件 / 文件夹
 - 单文件提取、密码压缩包输入
 - 压缩级别与分卷配置
-- Windows 11 顶层原生菜单 COM Shell 扩展
+- 右键菜单图标与批量 zip 打包
 - 亮色主题与自定义主题
 
 ## License

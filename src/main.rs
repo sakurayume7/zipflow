@@ -19,13 +19,15 @@ fn main() {
         return;
     }
 
-    // Accept either `zipflow.exe <archive>` or `zipflow.exe --context-open <archive>`.
-    let initial = match args.get(1).map(|s| s.as_str()) {
-        Some("--context-open") => args.get(2).map(PathBuf::from),
-        Some(arg) if !arg.starts_with("--") => Some(PathBuf::from(arg)),
-        _ => None,
-    }
-    .filter(|p| p.is_file());
+    // Accept `zipflow.exe <archive>`, `--context-open <archive>`,
+    // or `--context-extract-dialog <archive>`.
+    let (initial, extract_dialog) = match args.get(1).map(|s| s.as_str()) {
+        Some("--context-open") => (args.get(2).map(PathBuf::from), false),
+        Some("--context-extract-dialog") => (args.get(2).map(PathBuf::from), true),
+        Some(arg) if !arg.starts_with("--") => (Some(PathBuf::from(arg)), false),
+        _ => (None, false),
+    };
+    let startup = initial.filter(|p| p.is_file()).map(|p| (p, extract_dialog));
 
     // If the executable was moved since registration, refresh shell command paths.
     context_menu::repair_if_moved();
@@ -34,7 +36,7 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
-            let init = initial.clone();
+            let init = startup.clone();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),

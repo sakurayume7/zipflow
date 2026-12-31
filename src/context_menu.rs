@@ -1,25 +1,29 @@
-//! Windows Explorer context-menu integration (per-user, no elevation required).
+//! Windows Explorer context-menu integration via a COM Shell extension.
 //!
-//! Uses the classic Shell registry verbs under `HKCU\Software\Classes`, which work
-//! on Windows 10 and Windows 11. On Windows 11 they appear under "Show more options"
-//! (Shift + right-click), unless the user pins ZipFlow to the top-level menu.
+//! `zipflow_shell.dll` registers a top-level `ZipFlow` submenu directly in the
+//! Windows 11 / Windows 10 Explorer menu (Bandizip style). Registration is
+//! per-user under `HKCU` and requires no administrator privileges.
 
-use std::ffi::{OsStr, OsString};
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use zipflow_core::utils::format_bytes;
 use zipflow_core::{
-    ArchiveFormat, CompressionLevel, ExtractOptions, create_archive, extract_archive,
+    ArchiveFormat, CompressionLevel, ExtractOptions, create_archive, extract_archive, list_archive,
 };
 
 const ARCHIVE_EXTS: &[&str] = &[
     ".zip", ".7z", ".tar", ".gz", ".tgz", ".zst", ".tzst", ".xz", ".txz", ".bz2", ".tbz2",
 ];
 
+const CLSID: &str = "{7F4A9D2E-3B81-4C6F-9E12-A8D5C71B40F3}";
 const MARKER_KEY: &str = r"Software\ZipFlow";
+const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+const SHCNF_IDLIST: u32 = 0;
 
-type HKEY = *mut std::ffi::c_void;
+type HKEY = *mut c_void;
 const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
 const KEY_ALL_ACCESS: u32 = 0x000F_003F;
 const REG_SZ: u32 = 1;
@@ -36,7 +40,7 @@ unsafe extern "system" {
         class: *const u16,
         options: u32,
         sam_desired: u32,
-        security: *const std::ffi::c_void,
+        security: *const c_void,
         result: *mut HKEY,
         disposition: *mut u32,
     ) -> i32;
@@ -67,10 +71,15 @@ unsafe extern "system" {
     fn RegCloseKey(h_key: HKEY) -> i32;
 }
 
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHChangeNotify(event: i32, flags: u32, item1: *const c_void, item2: *const c_void);
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn MessageBoxW(
-        hwnd: *mut std::ffi::c_void,
+        hwnd: *mut c_void,
         text: *const u16,
         caption: *const u16,
         kind: u32,
@@ -84,6 +93,10 @@ fn wide(s: &str) -> Vec<u16> {
 fn from_wide(units: &[u16]) -> OsString {
     let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
     OsString::from_wide(&units[..end])
+}
+
+fn notify_shell() {
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) };
 }
 
 struct RegKey(HKEY);
@@ -169,7 +182,6 @@ impl Drop for RegKey {
 fn delete_tree(path: &str) -> Result<(), String> {
     let code = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(path).as_ptr()) };
     if code == ERROR_SUCCESS || code == 2 {
-        // ERROR_FILE_NOT_FOUND means already absent.
         Ok(())
     } else {
         Err(format!("无法删除注册表键 {path} (错误码 {code})"))
@@ -180,89 +192,75 @@ pub fn exe_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("zipflow.exe"))
 }
 
-fn command_line(flag: &str, arg: &str) -> String {
-    let exe = exe_path().display().to_string();
-    format!("\"{exe}\" {flag} \"{arg}\"")
+pub fn dll_path() -> PathBuf {
+    exe_path().with_file_name("zipflow_shell.dll")
 }
 
-/// Install shell verbs. Idempotent: overwrites only entries owned by ZipFlow.
+fn clsid_key() -> String {
+    format!(r"Software\Classes\CLSID\{CLSID}")
+}
+
+fn handler_key(scope: &str) -> String {
+    format!(r"Software\Classes\{scope}\ShellEx\ContextMenuHandlers\ZipFlow")
+}
+
+/// Register the COM shell extension for all supported archive types + folders.
 pub fn install() -> Result<(), String> {
     let exe = exe_path();
-    if !exe.is_file() {
-        return Err("无法确定 zipflow.exe 路径".into());
+    let dll = dll_path();
+    if !dll.is_file() {
+        return Err("未找到 zipflow_shell.dll，请先执行 cargo build --release --workspace".into());
     }
     let exe_s = exe.display().to_string();
-    let icon = format!("{exe_s},0");
+    let dll_s = dll.display().to_string();
 
-    // Archive file verbs, scoped by extension via SystemFileAssociations.
+    // Remove legacy static verbs from earlier versions so no duplicate items appear.
+    uninstall_legacy()?;
+
+    // COM class registration (per-user, no elevation).
+    let clsid = clsid_key();
+    RegKey::create(&clsid)?.set_sz("", "ZipFlow Shell Extension")?;
+    let inproc = RegKey::create(&format!(r"{clsid}\InprocServer32"))?;
+    inproc.set_sz("", &dll_s)?;
+    inproc.set_sz("ThreadingModel", "Apartment")?;
+
+    // Context menu handlers for archive extensions and directories.
     for ext in ARCHIVE_EXTS {
-        let base = format!(r"Software\Classes\SystemFileAssociations\{ext}\shell");
-
-        let open = RegKey::create(&format!(r"{base}\ZipFlow.Open"))?;
-        open.set_sz("", "使用 ZipFlow 打开查看")?;
-        open.set_sz("Icon", &icon)?;
-        open.set_sz("Position", "Top")?;
-        RegKey::create(&format!(r"{base}\ZipFlow.Open\command"))?
-            .set_sz("", &command_line("--context-open", "%1"))?;
-
-        let here = RegKey::create(&format!(r"{base}\ZipFlow.ExtractHere"))?;
-        here.set_sz("", "解压到当前文件夹")?;
-        here.set_sz("Icon", &icon)?;
-        RegKey::create(&format!(r"{base}\ZipFlow.ExtractHere\command"))?
-            .set_sz("", &command_line("--context-extract-here", "%1"))?;
-
-        let folder = RegKey::create(&format!(r"{base}\ZipFlow.ExtractToFolder"))?;
-        folder.set_sz("", "解压到同名文件夹")?;
-        folder.set_sz("Icon", &icon)?;
-        RegKey::create(&format!(r"{base}\ZipFlow.ExtractToFolder\command"))?
-            .set_sz("", &command_line("--context-extract", "%1"))?;
+        let scope = format!(r"SystemFileAssociations\{ext}");
+        RegKey::create(&handler_key(&scope))?.set_sz("", CLSID)?;
     }
+    RegKey::create(&handler_key("Directory"))?.set_sz("", CLSID)?;
 
-    // Directory verbs.
-    let dir_base = r"Software\Classes\Directory\shell";
-    let zip = RegKey::create(&format!(r"{dir_base}\ZipFlow.CompressZip"))?;
-    zip.set_sz("", "使用 ZipFlow 压缩为 ZIP")?;
-    zip.set_sz("Icon", &icon)?;
-    zip.set_sz("Position", "Top")?;
-    RegKey::create(&format!(r"{dir_base}\ZipFlow.CompressZip\command"))?
-        .set_sz("", &format!("\"{exe_s}\" --context-compress zip \"%1\""))?;
+    // Ensure the CLSID is not blocked for this user.
+    let _ = delete_tree(&format!(
+        r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked\{CLSID}"
+    ));
 
-    let seven = RegKey::create(&format!(r"{dir_base}\ZipFlow.Compress7z"))?;
-    seven.set_sz("", "使用 ZipFlow 压缩为 7Z")?;
-    seven.set_sz("Icon", &icon)?;
-    RegKey::create(&format!(r"{dir_base}\ZipFlow.Compress7z\command"))?
-        .set_sz("", &format!("\"{exe_s}\" --context-compress 7z \"%1\""))?;
-
-    // Folder background (right-click empty area inside a directory).
-    let bg_base = r"Software\Classes\Directory\Background\shell";
-    let bg_zip = RegKey::create(&format!(r"{bg_base}\ZipFlow.CompressHereZip"))?;
-    bg_zip.set_sz("", "将当前文件夹压缩为 ZIP")?;
-    bg_zip.set_sz("Icon", &icon)?;
-    RegKey::create(&format!(r"{bg_base}\ZipFlow.CompressHereZip\command"))?
-        .set_sz("", &format!("\"{exe_s}\" --context-compress zip \"%V\""))?;
-
-    let bg_seven = RegKey::create(&format!(r"{bg_base}\ZipFlow.CompressHere7z"))?;
-    bg_seven.set_sz("", "将当前文件夹压缩为 7Z")?;
-    bg_seven.set_sz("Icon", &icon)?;
-    RegKey::create(&format!(r"{bg_base}\ZipFlow.CompressHere7z\command"))?
-        .set_sz("", &format!("\"{exe_s}\" --context-compress 7z \"%V\""))?;
-
-    // Single-file compression (any file type).
-    let star_base = r"Software\Classes\*\shell";
-    let file_zip = RegKey::create(&format!(r"{star_base}\ZipFlow.CompressZip"))?;
-    file_zip.set_sz("", "使用 ZipFlow 压缩为 ZIP")?;
-    file_zip.set_sz("Icon", &icon)?;
-    RegKey::create(&format!(r"{star_base}\ZipFlow.CompressZip\command"))?
-        .set_sz("", &format!("\"{exe_s}\" --context-compress zip \"%1\""))?;
-
-    // Marker for status detection and exe relocation tracking.
     RegKey::create(MARKER_KEY)?.set_sz("InstalledExe", &exe_s)?;
+    RegKey::open(MARKER_KEY)
+        .ok_or_else(|| "无法写入安装标记".to_string())?
+        .set_sz("ShellMode", "com")?;
 
+    notify_shell();
     Ok(())
 }
 
-/// Remove all ZipFlow-owned shell verbs. Other software's entries are untouched.
+/// Remove all ZipFlow shell registrations (COM + legacy).
 pub fn uninstall() -> Result<(), String> {
+    for ext in ARCHIVE_EXTS {
+        let scope = format!(r"SystemFileAssociations\{ext}");
+        delete_tree(&handler_key(&scope))?;
+    }
+    delete_tree(&handler_key("Directory"))?;
+    delete_tree(&clsid_key())?;
+    uninstall_legacy()?;
+    delete_tree(MARKER_KEY)?;
+    notify_shell();
+    Ok(())
+}
+
+/// Clean up the earlier static-verb registry entries (v0.1.0 - v0.1.2).
+fn uninstall_legacy() -> Result<(), String> {
     for ext in ARCHIVE_EXTS {
         let base = format!(r"Software\Classes\SystemFileAssociations\{ext}\shell");
         delete_tree(&format!(r"{base}\ZipFlow.Open"))?;
@@ -274,21 +272,40 @@ pub fn uninstall() -> Result<(), String> {
     delete_tree(r"Software\Classes\Directory\Background\shell\ZipFlow.CompressHereZip")?;
     delete_tree(r"Software\Classes\Directory\Background\shell\ZipFlow.CompressHere7z")?;
     delete_tree(r"Software\Classes\*\shell\ZipFlow.CompressZip")?;
-    delete_tree(MARKER_KEY)?;
     Ok(())
 }
 
 pub fn is_installed() -> bool {
-    RegKey::open(MARKER_KEY)
-        .and_then(|k| k.get_sz("InstalledExe"))
-        .is_some()
+    let marker = match RegKey::open(MARKER_KEY) {
+        Some(k) => k,
+        None => return false,
+    };
+    let mode = marker.get_sz("ShellMode").unwrap_or_default();
+    let clsid = match RegKey::open(&format!(r"{}\InprocServer32", clsid_key())) {
+        Some(k) => k,
+        None => return false,
+    };
+    mode == "com"
+        && clsid.get_sz("").is_some()
+        && dll_path().is_file()
 }
 
-/// Refresh registered command paths when zipflow.exe has been moved.
+/// Refresh registered paths when zipflow.exe / zipflow_shell.dll has been moved.
 pub fn repair_if_moved() {
-    if let Some(Some(registered)) = RegKey::open(MARKER_KEY).map(|k| k.get_sz("InstalledExe")) {
-        let current = exe_path().display().to_string();
-        if !registered.eq_ignore_ascii_case(&current) {
+    let Some(marker) = RegKey::open(MARKER_KEY) else {
+        return;
+    };
+    let Some(registered) = marker.get_sz("InstalledExe") else {
+        return;
+    };
+    let current = exe_path().display().to_string();
+    if !registered.eq_ignore_ascii_case(&current) {
+        let _ = install();
+        return;
+    }
+    if let Some(inproc) = RegKey::open(&format!(r"{}\InprocServer32", clsid_key())) {
+        let dll = dll_path().display().to_string();
+        if inproc.get_sz("").as_deref() != Some(dll.as_str()) {
             let _ = install();
         }
     }
@@ -315,6 +332,73 @@ fn unique_output(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     candidate
 }
 
+fn archive_stem(archive: &Path) -> String {
+    archive
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "archive".into())
+}
+
+fn parent_of(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if parent.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        parent.to_path_buf()
+    }
+}
+
+fn headless_extract(archive: &Path, dest: &Path, label: &str) {
+    let mut options = ExtractOptions::default();
+    options.overwrite = true;
+    match extract_archive(archive, dest, &options, None) {
+        Ok(report) => {
+            println!(
+                "{label} · {} 个文件 ({}) → {}",
+                report.files,
+                format_bytes(report.total_bytes),
+                report.dest.display()
+            );
+        }
+        Err(e) => {
+            message_box(&format!("{label}失败：\n{}\n\n{}", archive.display(), e));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Smart extract (Bandizip semantics):
+/// - multiple top-level entries -> create `<archive_stem>\` and extract there
+/// - a single top-level entry -> extract directly into the archive's directory
+fn smart_extract(archive: &Path) {
+    let info = match list_archive(archive) {
+        Ok(i) => i,
+        Err(e) => {
+            message_box(&format!("智能解压失败：\n{}\n\n{}", archive.display(), e));
+            std::process::exit(1);
+        }
+    };
+    let mut roots: HashSet<String> = HashSet::new();
+    for entry in &info.entries {
+        let first = entry
+            .path
+            .trim_start_matches(['/', '\\'])
+            .split(['/', '\\'])
+            .next()
+            .unwrap_or("");
+        if !first.is_empty() {
+            roots.insert(first.to_string());
+        }
+    }
+    let parent = parent_of(archive);
+    let dest = if roots.len() > 1 {
+        parent.join(archive_stem(archive))
+    } else {
+        parent
+    };
+    headless_extract(archive, &dest, "智能解压到此处");
+}
+
 /// Headless worker for Explorer shell verbs. Returns true if handled.
 pub fn run_context_action(args: &[String]) -> bool {
     let Some(flag) = args.get(1).map(|s| s.as_str()) else {
@@ -322,7 +406,7 @@ pub fn run_context_action(args: &[String]) -> bool {
     };
     match flag {
         "--install-context-menu" => match install() {
-            Ok(()) => println!("ZipFlow 右键菜单已安装（当前用户，无需管理员权限）"),
+            Ok(()) => println!("ZipFlow 右键菜单已安装（COM Shell 扩展，无需管理员权限）"),
             Err(e) => {
                 eprintln!("安装失败: {e}");
                 std::process::exit(1);
@@ -335,37 +419,32 @@ pub fn run_context_action(args: &[String]) -> bool {
                 std::process::exit(1);
             }
         },
-        "--context-extract" | "--context-extract-here" => {
+        // 解压到此处：不判断包内结构，直接解压到当前目录。
+        "--context-extract-here" => {
             let Some(archive) = args.get(2) else {
                 return false;
             };
             let archive = PathBuf::from(archive);
-            let dest = if flag == "--context-extract-here" {
-                archive.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
-            } else {
-                let stem = archive
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "extracted".into());
-                archive.parent().unwrap_or_else(|| Path::new(".")).join(stem)
-            };
-            let mut options = ExtractOptions::default();
-            options.overwrite = true;
-            match extract_archive(&archive, &dest, &options, None) {
-                Ok(report) => {
-                    println!(
-                        "已解压 {} 个文件 ({}) → {}",
-                        report.files,
-                        format_bytes(report.total_bytes),
-                        report.dest.display()
-                    );
-                }
-                Err(e) => {
-                    message_box(&format!("解压失败：\n{}\n\n{}", archive.display(), e));
-                    std::process::exit(1);
-                }
-            }
+            headless_extract(&archive, &parent_of(&archive), "解压到此处");
         }
+        // 智能解压到此处：多顶层条目放同名文件夹，单条目直接放当前目录。
+        "--context-smart-extract" => {
+            let Some(archive) = args.get(2) else {
+                return false;
+            };
+            smart_extract(&PathBuf::from(archive));
+        }
+        // 解压到 <归档名>\：无论包内结构，直接放到同名文件夹。
+        "--context-extract" => {
+            let Some(archive) = args.get(2) else {
+                return false;
+            };
+            let archive = PathBuf::from(archive);
+            let dest = parent_of(&archive).join(archive_stem(&archive));
+            headless_extract(&archive, &dest, "解压到同名文件夹");
+        }
+        // 解压到其他文件夹... / 用 ZipFlow 打开...：交由 GUI 处理。
+        "--context-extract-dialog" | "--context-open" => return false,
         "--context-compress" => {
             let (Some(kind), Some(target)) = (args.get(2), args.get(3)) else {
                 return false;
@@ -376,19 +455,8 @@ pub fn run_context_action(args: &[String]) -> bool {
                 _ => return false,
             };
             let target = PathBuf::from(target);
-            let Some(parent) = target.parent() else {
-                return false;
-            };
-            let parent = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            let stem = target
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "archive".into());
-            let output = unique_output(parent, &stem, format.default_extension());
+            let parent = parent_of(&target);
+            let output = unique_output(&parent, &archive_stem(&target), format.default_extension());
             match create_archive(format, &[target.clone()], &output, CompressionLevel::Balanced, None)
             {
                 Ok(bytes) => {
