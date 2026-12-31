@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use async_channel::{Receiver, Sender};
 use gpui::Context;
+
+use crate::context_menu;
 use zipflow_core::utils::{format_bytes, is_image_extension, is_text_extension};
 use zipflow_core::{
     ArchiveFormat, ArchiveInfo, CompressionLevel, ExtractOptions, Preview, Progress,
@@ -34,12 +36,13 @@ pub struct ZipFlow {
     pub progress: Option<Progress>,
     pub create_format: ArchiveFormat,
     pub level: CompressionLevel,
+    pub ctx_installed: bool,
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
 }
 
 impl ZipFlow {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>, initial: Option<PathBuf>) -> Self {
         let (tx, rx) = async_channel::unbounded();
         let mut this = Self {
             archives: Vec::new(),
@@ -48,12 +51,13 @@ impl ZipFlow {
             filter: String::new(),
             preview: None,
             preview_png: None,
-            status: "就绪 · 拖放或点击「打开压缩包」开始".into(),
+            status: "就绪 · 点击「打开压缩包」或使用右键菜单开始".into(),
             error: None,
             busy: false,
             progress: None,
             create_format: ArchiveFormat::Zip,
             level: CompressionLevel::Balanced,
+            ctx_installed: context_menu::is_installed(),
             tx,
             rx,
         };
@@ -66,15 +70,35 @@ impl ZipFlow {
         })
         .detach();
 
-        // Allow `zipflow.exe path/to/archive.zip` (and Windows file association).
-        if let Some(arg) = std::env::args().nth(1) {
-            let path = PathBuf::from(arg);
-            if path.is_file() {
-                this.open_archive(path, cx);
-            }
+        if let Some(path) = initial {
+            this.open_archive(path, cx);
         }
 
         this
+    }
+
+    pub fn toggle_context_menu(&mut self, cx: &mut Context<Self>) {
+        let result = if self.ctx_installed {
+            context_menu::uninstall().map(|_| false)
+        } else {
+            context_menu::install().map(|_| true)
+        };
+        match result {
+            Ok(installed) => {
+                self.ctx_installed = installed;
+                self.status = if installed {
+                    "右键菜单已安装 · 压缩包右键可打开/解压，文件夹右键可压缩".into()
+                } else {
+                    "右键菜单已卸载".into()
+                };
+                self.error = None;
+            }
+            Err(e) => {
+                self.status = "右键菜单操作失败".into();
+                self.error = Some(e);
+            }
+        }
+        cx.notify();
     }
 
     fn handle_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {

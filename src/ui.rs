@@ -147,6 +147,7 @@ impl Render for ZipFlow {
         let filter = self.filter.clone();
         let create_format = self.create_format;
         let has_archive = self.current.is_some();
+        let ctx_installed = self.ctx_installed;
 
         div()
             .size_full()
@@ -210,6 +211,34 @@ impl Render for ZipFlow {
                                     .text_xs()
                                     .text_color(theme::success())
                                     .child("Zip Slip / 炸弹防护已开启"),
+                            )
+                            .child(
+                                div()
+                                    .id("ctx-menu-toggle")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(if ctx_installed {
+                                        theme::accent_soft()
+                                    } else {
+                                        theme::panel()
+                                    })
+                                    .text_xs()
+                                    .text_color(if ctx_installed {
+                                        theme::accent_text()
+                                    } else {
+                                        theme::muted()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::hover()))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_context_menu(cx)
+                                    }))
+                                    .child(if ctx_installed {
+                                        "右键菜单已启用 · 点击卸载"
+                                    } else {
+                                        "安装右键菜单"
+                                    }),
                             ),
                     ),
             )
